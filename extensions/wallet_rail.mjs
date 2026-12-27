@@ -77,6 +77,79 @@ function toChecksumAddress(hex) {
   return out;
 }
 
+const SECP_P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const SECP_HALF_N = SECP_N >> 1n;
+const SECP_GX = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+const SECP_GY = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
+const mod = (a, m) => ((a % m) + m) % m;
+function modInv(a, m) {
+  let [oldR, r] = [mod(a, m), m];
+  let [oldS, s] = [1n, 0n];
+  while (r !== 0n) {
+    const q = oldR / r;
+    [oldR, r] = [r, oldR - q * r];
+    [oldS, s] = [s, oldS - q * s];
+  }
+  return mod(oldS, m);
+}
+function pointAdd(p1, p2) {
+  if (!p1) return p2;
+  if (!p2) return p1;
+  const [x1, y1] = p1;
+  const [x2, y2] = p2;
+  if (x1 === x2 && y1 !== y2) return null;
+  const lam = x1 === x2 && y1 === y2
+    ? mod(3n * x1 * x1 * modInv(2n * y1, SECP_P), SECP_P)
+    : mod((y2 - y1) * modInv(x2 - x1, SECP_P), SECP_P);
+  const x3 = mod(lam * lam - x1 - x2, SECP_P);
+  return [x3, mod(lam * (x1 - x3) - y1, SECP_P)];
+}
+function pointMul(k, pt = [SECP_GX, SECP_GY]) {
+  let res = null, addend = pt, sc = mod(k, SECP_N);
+  while (sc > 0n) { if (sc & 1n) res = pointAdd(res, addend); addend = pointAdd(addend, addend); sc >>= 1n; }
+  return res;
+}
+function rfc6979K(privBuf, msgHash32) {
+  let v = Buffer.alloc(32, 0x01), k = Buffer.alloc(32, 0x00);
+  const hmac = (key, ...parts) => { const h = crypto.createHmac('sha256', key); for (const p of parts) h.update(p); return h.digest(); };
+  k = hmac(k, v, Buffer.from([0x00]), privBuf, msgHash32); v = hmac(k, v);
+  k = hmac(k, v, Buffer.from([0x01]), privBuf, msgHash32); v = hmac(k, v);
+  while (true) {
+    v = hmac(k, v);
+    const c = BigInt('0x' + v.toString('hex'));
+    if (c >= 1n && c < SECP_N) return c;
+    k = hmac(k, v, Buffer.from([0x00])); v = hmac(k, v);
+  }
+}
+function signSecp256k1(msgHash32, privKeyHex) {
+  const privBuf = Buffer.from(String(privKeyHex).replace(/^0x/, ''), 'hex');
+  const d = BigInt('0x' + privBuf.toString('hex'));
+  const z = BigInt('0x' + msgHash32.toString('hex'));
+  const k = rfc6979K(privBuf, msgHash32);
+  const [rx, ry] = pointMul(k);
+  const r = mod(rx, SECP_N);
+  let s = mod(modInv(k, SECP_N) * (z + r * d), SECP_N);
+  let yParity = Number(ry & 1n);
+  if (s > SECP_HALF_N) { s = SECP_N - s; yParity ^= 1; }
+  return { r, s, yParity };
+}
+function loadWalletSecret(label, passphrase = null) {
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(label)) throw new Error('Invalid wallet label');
+  const filePath = path.join(WALLET_DIR, `${label}.json`);
+  if (!fs.existsSync(filePath)) throw new Error(`Wallet '${label}' not found`);
+  const env = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  if (env.secret?.encrypted) {
+    if (!passphrase) throw new Error('Passphrase required to unlock encrypted wallet');
+    const key = crypto.scryptSync(passphrase, Buffer.from(env.secret.salt, 'hex'), 32);
+    const dec = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(env.secret.iv, 'hex'));
+    dec.setAuthTag(Buffer.from(env.secret.tag, 'hex'));
+    const pt = Buffer.concat([dec.update(Buffer.from(env.secret.ciphertext, 'hex')), dec.final()]);
+    return { ...env, ...JSON.parse(pt.toString('utf8')) };
+  }
+  return { ...env, ...(env.secret?.data || {}) };
+}
+
 function generateEvmWallet() {
   const priv = crypto.randomBytes(32);
   const ecdh = crypto.createECDH('secp256k1');
@@ -300,6 +373,61 @@ export default function registerWalletRail(pi) {
         baseMainnetUsdc: (Number(rawUsdc) / 1e6).toFixed(6),
         funded: rawUsdc >= requiredAtomic,
       };
+      return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }], details: out };
+    },
+  });
+
+  pi.registerTool({
+    name: 'wallet_x402_sign',
+    label: 'Sign x402 X-PAYMENT Header',
+    description: 'Discover /.well-known/x402 on a gateway and sign a 65-byte deterministic RFC 6979 secp256k1 X-PAYMENT base64 header using a local EVM wallet.',
+    parameters: {
+      type: 'object',
+      properties: {
+        from_label: { type: 'string' },
+        gateway_url: { type: 'string' },
+        route: { type: 'string' },
+        passphrase: { type: 'string' },
+      },
+      required: ['from_label', 'gateway_url', 'route'],
+    },
+    async execute(_id, params) {
+      const w = loadWalletSecret(params.from_label, params.passphrase || null);
+      if (w.chain !== 'evm' || !w.privateKeyHex) throw new Error('x402 signing requires a local EVM wallet');
+      const base = params.gateway_url.replace(/\/+$/, '');
+      const manifestUrl = base.endsWith('/.well-known/x402') ? base : `${base}/.well-known/x402`;
+      let text;
+      if ((process.env.HTTPS_PROXY || process.env.https_proxy) && process.env.NODE_USE_ENV_PROXY !== '1') {
+        const { stdout } = await execFileAsync('curl', ['-sS', '--max-time', '10', manifestUrl]);
+        text = stdout;
+      } else {
+        const res = await fetch(manifestUrl);
+        text = await res.text();
+      }
+      const manifest = JSON.parse(text);
+      const ep = (manifest.endpoints || []).find((e) => e.route === params.route);
+      if (!ep) throw new Error(`Route '${params.route}' not found in ${manifestUrl}`);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const authorization = {
+        from: w.address,
+        to: manifest.payTo,
+        value: String(ep.maxAmountRequired),
+        validAfter: String(nowSec - 60),
+        validBefore: String(nowSec + 300),
+        nonce: '0x' + crypto.randomBytes(32).toString('hex'),
+      };
+      const preimage = JSON.stringify({
+        x402Version: manifest.x402Version || 1,
+        network: manifest.network,
+        asset: manifest.asset,
+        route: ep.route,
+        authorization,
+      });
+      const { r, s, yParity } = signSecp256k1(keccak256(preimage), w.privateKeyHex);
+      const signature = '0x' + r.toString(16).padStart(64, '0') + s.toString(16).padStart(64, '0') + (27 + yParity).toString(16).padStart(2, '0');
+      const payload = { x402Version: manifest.x402Version || 1, scheme: 'exact', network: manifest.network, asset: manifest.asset, payload: { signature, authorization } };
+      const headerValue = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+      const out = { ok: true, manifestUrl, route: ep.route, priceUsdc: ep.priceUsdc, payer: w.address, headerName: 'X-PAYMENT', headerValue, signature };
       return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }], details: out };
     },
   });
