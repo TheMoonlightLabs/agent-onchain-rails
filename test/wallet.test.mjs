@@ -17,6 +17,7 @@ import {
   signEip1559Tx,
 } from '../lib/crypto.mjs';
 import { listWallets, loadWallet, saveWallet } from '../lib/keystore.mjs';
+import { buildX402PaymentHeader } from '../lib/x402.mjs';
 
 test('keccak256 matches exact Ethereum test vectors (NOT NIST SHA3-256)', () => {
   assert.equal(
@@ -112,4 +113,22 @@ test('Keystore enforces 0600 permissions and AES-256-GCM passphrase encryption',
   assert.equal(listWallets({ dir: tmpDir }).length, 1);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('buildX402PaymentHeader signs valid 65-byte secp256k1 X-PAYMENT header', () => {
+  const w = generateEvmWallet();
+  const manifest = {
+    x402Version: 1,
+    network: 'eip155:8453',
+    asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+    payTo: '0x742d35Cc6634C0532925a3b844Bc454e4438f44e',
+    endpoints: [{ route: '/v1/sla-bench/analyze', priceUsdc: '0.002', maxAmountRequired: '2000' }],
+  };
+  const res = buildX402PaymentHeader({ wallet: w, manifest, route: '/v1/sla-bench/analyze' });
+  assert.equal(res.headerName, 'X-PAYMENT');
+  const decoded = JSON.parse(Buffer.from(res.headerValue, 'base64').toString('utf8'));
+  assert.equal(decoded.x402Version, 1);
+  assert.equal(decoded.network, 'eip155:8453');
+  assert.equal(decoded.payload.authorization.from, w.address);
+  assert.match(decoded.payload.signature, /^0x[0-9a-f]{130}$/);
 });
