@@ -250,4 +250,57 @@ export default function registerWalletRail(pi) {
       return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }], details: out };
     },
   });
+
+  pi.registerTool({
+    name: 'wallet_x402_preflight',
+    label: 'x402 Gateway Pre-Flight Check',
+    description: 'Discover /.well-known/x402 on a gateway, match route price, and compare against live Base Mainnet USDC balance for any wallet label or address.',
+    parameters: {
+      type: 'object',
+      properties: {
+        gateway_url: { type: 'string', description: 'e.g. https://an-vex-x402-gateway.moonlightlabs.workers.dev' },
+        route: { type: 'string', description: 'e.g. /v1/sla-bench/analyze' },
+        address_or_label: { type: 'string' },
+      },
+      required: ['gateway_url', 'route', 'address_or_label'],
+    },
+    async execute(_id, params) {
+      let addr = params.address_or_label;
+      if (!addr.startsWith('0x') && addr.length < 32) {
+        const found = listWallets().find((w) => w.label === addr);
+        if (!found) throw new Error(`Wallet label '${addr}' not found`);
+        addr = found.address;
+      }
+      const base = params.gateway_url.replace(/\/+$/, '');
+      const manifestUrl = base.endsWith('/.well-known/x402') ? base : `${base}/.well-known/x402`;
+      let text;
+      if ((process.env.HTTPS_PROXY || process.env.https_proxy) && process.env.NODE_USE_ENV_PROXY !== '1') {
+        const { stdout } = await execFileAsync('curl', ['-sS', '--max-time', '10', manifestUrl]);
+        text = stdout;
+      } else {
+        const res = await fetch(manifestUrl);
+        text = await res.text();
+      }
+      const manifest = JSON.parse(text);
+      const ep = (manifest.endpoints || []).find((e) => e.route === params.route);
+      if (!ep) throw new Error(`Route '${params.route}' not found in ${manifestUrl}`);
+      const net = NETWORKS['base-mainnet'];
+      const padded = addr.toLowerCase().replace(/^0x/, '').padStart(64, '0');
+      const rawUsdc = BigInt(await jsonRpc(net.rpcUrl, 'eth_call', [{ to: net.usdc, data: '0x70a08231' + padded }, 'latest']) || '0x0');
+      const requiredAtomic = BigInt(ep.maxAmountRequired || '0');
+      const out = {
+        ok: true,
+        manifestUrl,
+        service: manifest.service,
+        network: manifest.network,
+        route: ep.route,
+        priceUsdc: ep.priceUsdc,
+        requiredAtomic: requiredAtomic.toString(),
+        payer: addr,
+        baseMainnetUsdc: (Number(rawUsdc) / 1e6).toFixed(6),
+        funded: rawUsdc >= requiredAtomic,
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }], details: out };
+    },
+  });
 }
