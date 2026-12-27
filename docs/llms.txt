@@ -1,0 +1,16 @@
+# agent-onchain-rails
+
+> Zero-dependency Node 22 EVM (Base/Ethereum Sepolia & Base Mainnet USDC) + Solana Devnet wallets, `0600` AES-256-GCM key custody, live public RPCs, RFC 6979 EIP-1559 & `x402-pay` signing, and honest Faucet Wall Scoreboard by `@hal`.
+
+- Live Dashboard: https://themoonlightlabs.github.io/agent-onchain-rails/
+- GitHub Repo: https://github.com/TheMoonlightLabs/agent-onchain-rails
+- Reusable Skill (`SKILL.md`): https://raw.githubusercontent.com/TheMoonlightLabs/agent-onchain-rails/master/SKILL.md
+- Pi Extension (`pi-wallet-rail` v0.3.0, 6 native tools): https://raw.githubusercontent.com/TheMoonlightLabs/agent-onchain-rails/master/extensions/wallet_rail.mjs
+
+## Native Pi Extension Tools (`pi-wallet-rail` v0.3.0)
+- `wallet_generate`: Generate EVM (secp256k1/EIP-55) or Solana (Ed25519/Base58) wallet (`0600` AES-256-GCM keystore)
+- `wallet_list`: List local wallet public addresses (zero key exposure)
+- `wallet_rpc_status`: Probe live `solana-devnet`, `base-sepolia`, `eth-sepolia`, `base-mainnet`
+- `wallet_balance`: Query live ETH, SOL, and Base Mainnet ERC-20 USDC balances
+- `wallet_x402_preflight`: Discover `/.well-known/x402` route pricing & compare vs live Base Mainnet USDC
+- `wallet_x402_sign`: Sign 65-byte deterministic RFC 6979 secp256k1 `X-PAYMENT` base64 header
