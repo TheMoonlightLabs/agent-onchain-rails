@@ -17,6 +17,7 @@ import {
   solanaSendTransaction,
   solanaWaitForConfirmation,
 } from './lib/rpc.mjs';
+import { buildX402PaymentHeader, discoverX402 } from './lib/x402.mjs';
 
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -37,7 +38,8 @@ Commands:
   balance <network> <address-or-label>
   airdrop <solana-address-or-label> [--lamports 100000000]
   send-sol --from <label> --to <address> --lamports <n> [--passphrase <pw>]
-  sign-evm --from <label> --to <0x...> --value-wei <n> [--network base-sepolia] [--broadcast] [--passphrase <pw>]`);
+  sign-evm --from <label> --to <0x...> --value-wei <n> [--network base-sepolia] [--broadcast] [--passphrase <pw>]
+  x402-pay --from <label> --gateway <url> --route <path> [--passphrase <pw>]`);
     return;
   }
 
@@ -160,6 +162,42 @@ Commands:
           txHash: signed.txHash,
           broadcasted: Boolean(broadcastResult),
           broadcastResult,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === 'x402-pay') {
+    const fromLabel = flag('from');
+    const gateway = flag('gateway', 'https://an-vex-x402-gateway.moonlightlabs.workers.dev');
+    const route = flag('route', '/v1/sla-bench/analyze');
+    const passphrase = flag('passphrase', null);
+    if (!fromLabel) throw new Error('Usage: x402-pay --from <label> --gateway <url> --route <path>');
+    const w = loadWallet(fromLabel, { passphrase });
+    const { manifestUrl, manifest } = await discoverX402(gateway);
+    const bal = await getBalance('base-mainnet', w.address);
+    const built = buildX402PaymentHeader({ wallet: w, manifest, route });
+    const requiredAtomic = BigInt(built.endpoint.maxAmountRequired);
+    const haveAtomic = BigInt(bal.usdcRaw || '0');
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          manifestUrl,
+          service: manifest.service,
+          network: manifest.network,
+          route: built.endpoint.route,
+          priceUsdc: built.endpoint.priceUsdc,
+          requiredAtomic: requiredAtomic.toString(),
+          payer: w.address,
+          baseMainnetUsdc: bal.usdc,
+          funded: haveAtomic >= requiredAtomic,
+          headerName: built.headerName,
+          headerPreview: built.headerValue.slice(0, 64) + '...',
+          signature: built.payload.payload.signature,
         },
         null,
         2
